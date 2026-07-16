@@ -224,6 +224,7 @@ body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-
     <div class="admin-tabs">
       <button class="active" onclick="adminTab('pending')">待审核注册</button>
       <button onclick="adminTab('users')">用户管理</button>
+      <button onclick="adminTab('createUser')">创建账号</button>
       <button onclick="adminTab('announce')">发布公告</button>
       <button onclick="adminTab('groups')">群聊管理</button>
     </div>
@@ -234,6 +235,17 @@ body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-
 
     <div class="admin-section" id="adminUsers">
       <table class="admin-table" id="usersTable"><thead><tr><th>ID</th><th>用户名</th><th>邮箱</th><th>状态</th><th>操作</th></tr></thead><tbody></tbody></table>
+    </div>
+
+    <div class="admin-section" id="adminCreateUser">
+      <h3 style="font-size:14px;margin-bottom:12px;color:var(--text2);">管理员可直接创建账号，无需邮箱审核</h3>
+      <div style="display:flex; gap:10px; margin-bottom:12px; flex-wrap:wrap;">
+        <input class="input" id="createUserName" placeholder="用户名" style="max-width:180px;">
+        <input class="input" id="createUserPass" type="password" placeholder="密码(至少6位)" style="max-width:180px;">
+        <input class="input" id="createUserEmail" placeholder="邮箱(可选)" style="max-width:220px;">
+        <button class="btn btn-accent" onclick="adminCreateUser()">直接创建</button>
+      </div>
+      <p id="createUserMsg" style="font-size:12px;min-height:20px;"></p>
     </div>
 
     <div class="admin-section" id="adminAnnounce">
@@ -276,12 +288,36 @@ body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-
   </div>
 </div>
 
+<!-- 管理员安全验证弹窗 -->
+<div class="modal-overlay hidden" id="adminSecurityModal">
+  <div class="modal">
+    <h3>⚡ 管理员二次验证</h3>
+    <p style="color:var(--text2);font-size:12px;margin-bottom:14px;">当前IP不在白名单内，请回答以下问题</p>
+    <div class="field"><label id="secQ1"></label><input class="input" id="secA1" placeholder="请输入答案"></div>
+    <div class="field"><label id="secQ2"></label><input class="input" id="secA2" placeholder="请输入答案"></div>
+    <div class="error" id="secError"></div>
+    <div class="actions">
+      <button class="btn btn-ghost" onclick="closeModal('adminSecurityModal');showLogin();">取消</button>
+      <button class="btn btn-accent" onclick="verifyAdminSecurity()">验证</button>
+    </div>
+  </div>
+</div>
+
 <script>
 // ==================== Supabase 配置 ====================
 // 拿到 Supabase 密钥后替换下面两行
 const SUPABASE_URL = 'https://dnfdynwagnwadjbvoubmj.supabase.co';
 const SUPABASE_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImRuZmR5bndhZ3dhZHlidm91Ym1qIiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODQxNjIyNDMsImV4cCI6MjA5OTczODI0M30.ucDaCMc5LJU90xTB4jdN2MBOtB68mFUdElfcI_oihVI';
 let supabase = null;
+
+// ==================== 管理员配置 ====================
+const ADMIN_ID = 1000;
+const ADMIN_IP = '119.138.205.43';
+const ADMIN_EMAIL = '3698749158@qq.com';
+const ADMIN_SECURITY = [
+  { q: '你所在的城市是？', a: '云浮' },
+  { q: '你读过的小学是？', a: '平台小学' }
+];
 
 // ==================== 全局状态 ====================
 let me = null;           // 当前用户 {id, username, is_admin}
@@ -339,12 +375,71 @@ async function doLogin() {
   const errEl = document.getElementById('loginError');
   if (!u || !p) { errEl.textContent = '请填写用户名和密码'; return; }
 
+  // 先查出用户
+  const { data: user } = await supabase.from('profiles').select('*').eq('username', u).single();
+  if (!user) { errEl.textContent = '用户名不存在'; return; }
+  
+  // 验证密码
   const pwHash = await sha256(p);
-  const { data } = await supabase.from('profiles').select('*').eq('username', u).eq('password_hash', pwHash).single();
-  if (!data) { errEl.textContent = '用户名或密码错误'; return; }
-  if (data.is_banned) { errEl.textContent = '你的账号已被管理员封禁'; return; }
+  if (pwHash !== user.password_hash) { errEl.textContent = '密码错误'; return; }
+  
+  if (user.is_banned) { errEl.textContent = '你的账号已被管理员封禁'; return; }
 
-  me = { id: data.id, username: data.username, is_admin: data.is_admin };
+  // 管理员额外安全验证
+  if (user.id === ADMIN_ID) {
+    const ipOk = await checkAdminIP();
+    if (ipOk) { return finishLogin(user); }
+    // IP不匹配 → 二次安全问题验证
+    document.getElementById('secQ1').textContent = '问题1: ' + ADMIN_SECURITY[0].q;
+    document.getElementById('secQ2').textContent = '问题2: ' + ADMIN_SECURITY[1].q;
+    document.getElementById('secA1').value = '';
+    document.getElementById('secA2').value = '';
+    document.getElementById('secError').textContent = '';
+    window._adminUser = user;
+    openModal('adminSecurityModal');
+    return;
+  }
+
+  return finishLogin(user);
+}
+
+async function verifyAdminSecurity() {
+  const a1 = document.getElementById('secA1').value.trim();
+  const a2 = document.getElementById('secA2').value.trim();
+  const errEl = document.getElementById('secError');
+  if (!a1 || !a2) { errEl.textContent = '请回答所有问题'; return; }
+  if (a1 !== ADMIN_SECURITY[0].a) { errEl.textContent = '第1个问题答案错误'; return; }
+  if (a2 !== ADMIN_SECURITY[1].a) { errEl.textContent = '第2个问题答案错误'; return; }
+
+  closeModal('adminSecurityModal');
+  if (window._adminUser) {
+    await finishLogin(window._adminUser);
+    window._adminUser = null;
+  }
+}
+
+async function checkAdminIP() {
+  try {
+    const urls = [
+      'https://api.ipify.org?format=json',
+      'https://api.ip.sb/ip',
+      'https://checkip.amazonaws.com'
+    ];
+    for (const url of urls) {
+      try {
+        const resp = await fetch(url, { signal: AbortSignal.timeout(3000) });
+        let ip = '';
+        if (url.includes('ipify')) { const d = await resp.json(); ip = d.ip; }
+        else { ip = (await resp.text()).trim(); }
+        if (ip === ADMIN_IP) return true;
+      } catch(e) { continue; }
+    }
+  } catch(e) {}
+  return false;
+}
+
+async function finishLogin(user) {
+  me = { id: user.id, username: user.username, is_admin: user.is_admin };
   const token = randomToken();
   await supabase.from('sessions').upsert({ user_id: me.id, token: token, last_active: new Date().toISOString() }, { onConflict: 'user_id' });
   localStorage.setItem('chat_session', token);
@@ -689,12 +784,15 @@ async function adminTab(tab) {
     document.querySelector('#adminPanel .admin-tabs button:nth-child(2)').classList.add('active');
     document.getElementById('adminUsers').classList.add('active');
     await loadUsers();
-  } else if (tab === 'announce') {
+  } else if (tab === 'createUser') {
     document.querySelector('#adminPanel .admin-tabs button:nth-child(3)').classList.add('active');
+    document.getElementById('adminCreateUser').classList.add('active');
+  } else if (tab === 'announce') {
+    document.querySelector('#adminPanel .admin-tabs button:nth-child(4)').classList.add('active');
     document.getElementById('adminAnnounce').classList.add('active');
     await loadAnnounceList();
   } else if (tab === 'groups') {
-    document.querySelector('#adminPanel .admin-tabs button:nth-child(4)').classList.add('active');
+    document.querySelector('#adminPanel .admin-tabs button:nth-child(5)').classList.add('active');
     document.getElementById('adminGroups').classList.add('active');
     await loadAdminGroups();
   }
@@ -727,6 +825,46 @@ async function rejectPending(id) {
   if (!confirm('确定拒绝该注册申请？')) return;
   await supabase.from('pending_registrations').delete().eq('id', id);
   await loadPending();
+}
+
+// ==================== 管理员直接创建账号 ====================
+async function adminCreateUser() {
+  const username = document.getElementById('createUserName').value.trim();
+  const password = document.getElementById('createUserPass').value;
+  const email = document.getElementById('createUserEmail').value.trim();
+  const msg = document.getElementById('createUserMsg');
+
+  if (!username || username.length < 2 || username.length > 20) { msg.innerHTML = '<span style="color:var(--danger)">用户名需2-20个字符</span>'; return; }
+  if (!password || password.length < 6) { msg.innerHTML = '<span style="color:var(--danger)">密码至少6位</span>'; return; }
+
+  // 检查用户名是否已存在
+  const { data: exist } = await supabase.from('profiles').select('id').eq('username', username).single();
+  if (exist) { msg.innerHTML = '<span style="color:var(--danger)">用户名已被占用</span>'; return; }
+
+  // 生成唯一用户ID（避开1000和已有ID）
+  const now = Date.now();
+  let uid = now % 900000000 + 100000;
+  // 确保不冲突
+  let conflict = true;
+  while (conflict) {
+    const { data: c } = await supabase.from('profiles').select('id').eq('id', uid).single();
+    if (!c) conflict = false;
+    else uid++;
+  }
+
+  const pwHash = await sha256(password);
+  const { error } = await supabase.from('profiles').insert({
+    id: uid, username: username, password_hash: pwHash,
+    email: email || null, is_admin: false, is_banned: false,
+    created_at: new Date().toISOString()
+  });
+
+  if (error) { msg.innerHTML = `<span style="color:var(--danger)">创建失败: ${error.message}</span>`; return; }
+
+  msg.innerHTML = `<span style="color:var(--green)">✅ 账号创建成功！用户名: ${username}，ID: ${uid}${email ? '，邮箱: ' + email : ''}</span>`;
+  document.getElementById('createUserName').value = '';
+  document.getElementById('createUserPass').value = '';
+  document.getElementById('createUserEmail').value = '';
 }
 
 async function loadUsers() {
