@@ -371,13 +371,28 @@ document.addEventListener('DOMContentLoaded', async () => {
   try {
     showStatus('正在连接后端...', 'loading');
     supabase = window.supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
-    // 测试连接
-    const test = await supabase.from('profiles').select('id').limit(1);
-    if (test.error && test.error.code !== 'PGRST116') {
-      showStatus('后端连接异常: ' + test.error.message, 'error');
+    // 测试连接（5秒超时）
+    let testOk = false;
+    try {
+      const test = await Promise.race([
+        supabase.from('profiles').select('id').limit(1),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('连接超时')), 5000))
+      ]);
+      if (test.error && test.error.code !== 'PGRST116') {
+        showStatus('后端连接异常: ' + test.error.message, 'error');
+      } else {
+        testOk = true;
+        showStatus('连接正常', 'ok');
+      }
+    } catch(e) {
+      showStatus('连接超时，请检查网络或刷新重试', 'error');
+    }
+    // 即使连接失败也允许用户操作
+    if (!testOk) {
+      const el = document.getElementById('sysStatus');
+      if (el) { el.style.display = 'none'; }
     } else {
-      showStatus('连接正常', 'ok');
-      setTimeout(() => { const el = document.getElementById('sysStatus'); if (el) el.className = 'loading'; el.style.display = 'none'; }, 2000);
+      setTimeout(() => { const el = document.getElementById('sysStatus'); if (el) { el.style.display = 'none'; } }, 2000);
     }
     await checkSession();
   } catch(e) {
