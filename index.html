@@ -25,6 +25,11 @@
 * { margin:0; padding:0; box-sizing:border-box; }
 body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; background: var(--bg); color: var(--text); height: 100vh; overflow: hidden; }
 
+#sysStatus { position: fixed; top: 0; left: 0; right: 0; z-index: 999; padding: 10px 16px; font-size: 13px; text-align: center; display: none; }
+#sysStatus.loading { display: block; background: var(--amber); color: #000; }
+#sysStatus.error { display: block; background: var(--danger); color: #fff; }
+#sysStatus.ok { display: block; background: var(--green); color: #fff; }
+
 .page { display: none; height: 100vh; width: 100vw; }
 .page.active { display: flex; }
 
@@ -35,6 +40,7 @@ body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-
 .btn-ghost { background: transparent; color: var(--text2); border: 1px solid var(--border); }
 .btn-ghost:hover { background: var(--bg3); }
 .btn-sm { padding: 6px 12px; font-size: 12px; border-radius: 6px; }
+.btn:disabled { opacity: 0.5; cursor: not-allowed; }
 
 .input { width: 100%; padding: 12px 14px; background: var(--bg); border: 1px solid var(--border); border-radius: var(--radius); color: var(--text); font-size: 14px; outline: none; }
 .input:focus { border-color: var(--accent); }
@@ -124,6 +130,7 @@ body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-
 </style>
 </head>
 <body>
+<div id="sysStatus" class="loading">系统初始化中...</div>
 
 <!-- 登录页 -->
 <div class="page active" id="loginPage">
@@ -305,8 +312,33 @@ body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-
 </div>
 
 <script>
+// ==================== 全局错误捕获 ====================
+window.onerror = function(msg, url, line) {
+  const el = document.getElementById('sysStatus');
+  if (el) { el.className = 'error'; el.textContent = 'JS错误: ' + msg + ' (行' + line + ')'; }
+  return false;
+};
+window.onunhandledrejection = function(e) {
+  const el = document.getElementById('sysStatus');
+  if (el) { el.className = 'error'; el.textContent = '未处理异常: ' + (e.reason?.message || e.reason); }
+};
+
+function showStatus(msg, type) {
+  const el = document.getElementById('sysStatus');
+  if (!el) return;
+  el.textContent = msg;
+  el.className = type || 'loading';
+}
+
+// ==================== 兼容工具 ====================
+function fetchWithTimeout(url, opts, ms) {
+  return new Promise((resolve, reject) => {
+    const t = setTimeout(() => reject(new Error('请求超时')), ms);
+    fetch(url, opts).then(r => { clearTimeout(t); resolve(r); }, e => { clearTimeout(t); reject(e); });
+  });
+}
+
 // ==================== Supabase 配置 ====================
-// 拿到 Supabase 密钥后替换下面两行
 const SUPABASE_URL = 'https://dnfdynwagnwadjbvoubmj.supabase.co';
 const SUPABASE_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImRuZmR5bndhZ3dhZHlidm91Ym1qIiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODQxNjIyNDMsImV4cCI6MjA5OTczODI0M30.ucDaCMc5LJU90xTB4jdN2MBOtB68mFUdElfcI_oihVI';
 let supabase = null;
@@ -321,90 +353,116 @@ const ADMIN_SECURITY = [
 ];
 
 // ==================== 全局状态 ====================
-let me = null;           // 当前用户 {id, username, is_admin}
+let me = null;
 let currentTab = 'public';
-let currentChat = null;  // {type:'public'|'private'|'group', id:xxx, name:'...'}
+let currentChat = null;
 let friends = [];
 let groups = [];
-let pendingVerify = null; // {username, email}
+let pendingVerify = null;
 let adminTargetTab = 'pending';
 
 // ==================== 初始化 ====================
-document.addEventListener('DOMContentLoaded', () => {
+document.addEventListener('DOMContentLoaded', async () => {
   if (!window.supabase) {
+    showStatus('Supabase库加载失败，请刷新页面或检查网络', 'error');
     document.body.innerHTML = '<div style="display:flex;align-items:center;justify-content:center;height:100vh;color:#ef4444;font-size:16px;text-align:center;padding:20px;">Supabase库加载失败，请检查网络后刷新页面<br>如果使用加速器请关闭后重试</div>';
     return;
   }
   try {
+    showStatus('正在连接后端...', 'loading');
     supabase = window.supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
-    checkSession();
+    // 测试连接
+    const test = await supabase.from('profiles').select('id').limit(1);
+    if (test.error && test.error.code !== 'PGRST116') {
+      showStatus('后端连接异常: ' + test.error.message, 'error');
+    } else {
+      showStatus('连接正常', 'ok');
+      setTimeout(() => { const el = document.getElementById('sysStatus'); if (el) el.className = 'loading'; el.style.display = 'none'; }, 2000);
+    }
+    await checkSession();
   } catch(e) {
-    document.body.innerHTML = '<div style="display:flex;align-items:center;justify-content:center;height:100vh;color:#ef4444;font-size:16px;">初始化失败: ' + e.message + '</div>';
+    showStatus('初始化失败: ' + e.message, 'error');
   }
 });
 
 async function checkSession() {
-  const sid = localStorage.getItem('chat_session');
-  if (!sid) return;
-  const { data } = await supabase.from('sessions').select('*, profiles!inner(*)').eq('token', sid).single();
-  if (data && data.profiles) {
-    me = { id: data.profiles.id, username: data.profiles.username, is_admin: data.profiles.is_admin };
-    enterMain();
+  try {
+    const sid = localStorage.getItem('chat_session');
+    if (!sid) return;
+    const { data } = await supabase.from('sessions').select('*, profiles!inner(*)').eq('token', sid).single();
+    if (data && data.profiles) {
+      me = { id: data.profiles.id, username: data.profiles.username, is_admin: data.profiles.is_admin };
+      enterMain();
+    }
+  } catch(e) {
+    console.log('Session check error:', e.message);
   }
 }
 
 // ==================== 页面切换 ====================
 function showPage(id) {
   document.querySelectorAll('.page').forEach(p => p.classList.remove('active'));
-  document.getElementById(id).classList.add('active');
+  const el = document.getElementById(id);
+  if (el) el.classList.add('active');
 }
 
 function showRegister() {
-  document.getElementById('regError').textContent = '';
-  document.getElementById('regUser').value = '';
-  document.getElementById('regPass').value = '';
-  document.getElementById('regPass2').value = '';
-  document.getElementById('regEmail').value = '';
+  const err = document.getElementById('regError');
+  if (err) err.textContent = '';
+  const u = document.getElementById('regUser');
+  const p = document.getElementById('regPass');
+  const p2 = document.getElementById('regPass2');
+  const e = document.getElementById('regEmail');
+  if (u) u.value = '';
+  if (p) p.value = '';
+  if (p2) p2.value = '';
+  if (e) e.value = '';
   showPage('registerPage');
 }
 
 function showLogin() {
-  document.getElementById('loginError').textContent = '';
-  document.getElementById('loginUser').value = '';
-  document.getElementById('loginPass').value = '';
+  const err = document.getElementById('loginError');
+  if (err) err.textContent = '';
+  const u = document.getElementById('loginUser');
+  const p = document.getElementById('loginPass');
+  if (u) u.value = '';
+  if (p) p.value = '';
   showPage('loginPage');
 }
 
 // ==================== 登录 ====================
 async function doLogin() {
-  const u = document.getElementById('loginUser').value.trim();
-  const p = document.getElementById('loginPass').value;
+  const uEl = document.getElementById('loginUser');
+  const pEl = document.getElementById('loginPass');
   const errEl = document.getElementById('loginError');
+  if (!uEl || !pEl || !errEl) return;
+  const u = uEl.value.trim();
+  const p = pEl.value;
   if (!u || !p) { errEl.textContent = '请填写用户名和密码'; return; }
   errEl.textContent = '登录中...';
 
   try {
-    // 先查出用户
     const { data: user, error: qErr } = await supabase.from('profiles').select('*').eq('username', u).single();
     if (qErr && qErr.code !== 'PGRST116') { errEl.textContent = '查询失败: ' + qErr.message; return; }
     if (!user) { errEl.textContent = '用户名不存在'; return; }
-    
-    // 验证密码
+
     const pwHash = await sha256(p);
     if (pwHash !== user.password_hash) { errEl.textContent = '密码错误'; return; }
-    
     if (user.is_banned) { errEl.textContent = '你的账号已被管理员封禁'; return; }
 
-    // 管理员额外安全验证
     if (user.id === ADMIN_ID) {
       const ipOk = await checkAdminIP();
       if (ipOk) { errEl.textContent = ''; return finishLogin(user); }
-      // IP不匹配 → 二次安全问题验证
-      document.getElementById('secQ1').textContent = '问题1: ' + ADMIN_SECURITY[0].q;
-      document.getElementById('secQ2').textContent = '问题2: ' + ADMIN_SECURITY[1].q;
-      document.getElementById('secA1').value = '';
-      document.getElementById('secA2').value = '';
-      document.getElementById('secError').textContent = '';
+      const sq1 = document.getElementById('secQ1');
+      const sq2 = document.getElementById('secQ2');
+      const sa1 = document.getElementById('secA1');
+      const sa2 = document.getElementById('secA2');
+      const se = document.getElementById('secError');
+      if (sq1) sq1.textContent = '问题1: ' + ADMIN_SECURITY[0].q;
+      if (sq2) sq2.textContent = '问题2: ' + ADMIN_SECURITY[1].q;
+      if (sa1) sa1.value = '';
+      if (sa2) sa2.value = '';
+      if (se) se.textContent = '';
       errEl.textContent = '';
       window._adminUser = user;
       openModal('adminSecurityModal');
@@ -415,16 +473,17 @@ async function doLogin() {
     return finishLogin(user);
   } catch(e) {
     errEl.textContent = '登录异常: ' + e.message;
+    console.error('Login error:', e);
   }
 }
 
 async function verifyAdminSecurity() {
-  const a1 = document.getElementById('secA1').value.trim();
-  const a2 = document.getElementById('secA2').value.trim();
+  const a1 = document.getElementById('secA1')?.value.trim() || '';
+  const a2 = document.getElementById('secA2')?.value.trim() || '';
   const errEl = document.getElementById('secError');
-  if (!a1 || !a2) { errEl.textContent = '请回答所有问题'; return; }
-  if (a1 !== ADMIN_SECURITY[0].a) { errEl.textContent = '第1个问题答案错误'; return; }
-  if (a2 !== ADMIN_SECURITY[1].a) { errEl.textContent = '第2个问题答案错误'; return; }
+  if (!a1 || !a2) { if (errEl) errEl.textContent = '请回答所有问题'; return; }
+  if (a1 !== ADMIN_SECURITY[0].a) { if (errEl) errEl.textContent = '第1个问题答案错误'; return; }
+  if (a2 !== ADMIN_SECURITY[1].a) { if (errEl) errEl.textContent = '第2个问题答案错误'; return; }
 
   closeModal('adminSecurityModal');
   if (window._adminUser) {
@@ -442,7 +501,7 @@ async function checkAdminIP() {
     ];
     for (const url of urls) {
       try {
-        const resp = await fetch(url, { signal: AbortSignal.timeout(3000) });
+        const resp = await fetchWithTimeout(url, {}, 3000);
         let ip = '';
         if (url.includes('ipify')) { const d = await resp.json(); ip = d.ip; }
         else { ip = (await resp.text()).trim(); }
@@ -454,20 +513,30 @@ async function checkAdminIP() {
 }
 
 async function finishLogin(user) {
-  me = { id: user.id, username: user.username, is_admin: user.is_admin };
-  const token = randomToken();
-  await supabase.from('sessions').upsert({ user_id: me.id, token: token, last_active: new Date().toISOString() }, { onConflict: 'user_id' });
-  localStorage.setItem('chat_session', token);
-  enterMain();
+  try {
+    me = { id: user.id, username: user.username, is_admin: user.is_admin };
+    const token = randomToken();
+    await supabase.from('sessions').upsert({ user_id: me.id, token: token, last_active: new Date().toISOString() }, { onConflict: 'user_id' });
+    localStorage.setItem('chat_session', token);
+    enterMain();
+  } catch(e) {
+    console.error('Finish login error:', e);
+  }
 }
 
 // ==================== 注册 ====================
 async function doRegister() {
-  const u = document.getElementById('regUser').value.trim();
-  const p = document.getElementById('regPass').value;
-  const p2 = document.getElementById('regPass2').value;
-  const e = document.getElementById('regEmail').value.trim();
+  const uEl = document.getElementById('regUser');
+  const pEl = document.getElementById('regPass');
+  const p2El = document.getElementById('regPass2');
+  const eEl = document.getElementById('regEmail');
   const errEl = document.getElementById('regError');
+  if (!uEl || !pEl || !p2El || !eEl || !errEl) return;
+
+  const u = uEl.value.trim();
+  const p = pEl.value;
+  const p2 = p2El.value;
+  const e = eEl.value.trim();
   if (!u || u.length < 2 || u.length > 20) { errEl.textContent = '用户名需2-20个字符'; return; }
   if (!p || p.length < 6) { errEl.textContent = '密码至少6位'; return; }
   if (p !== p2) { errEl.textContent = '两次密码不一致'; return; }
@@ -475,120 +544,136 @@ async function doRegister() {
   errEl.textContent = '提交中...';
 
   try {
-  // 检查用户名唯一
-  const { data: exist } = await supabase.from('profiles').select('id').eq('username', u).single();
-  if (exist) { errEl.textContent = '用户名已被占用'; return; }
+    const { data: exist } = await supabase.from('profiles').select('id').eq('username', u).single();
+    if (exist) { errEl.textContent = '用户名已被占用'; return; }
 
-  const { data: existPending } = await supabase.from('pending_registrations').select('id').eq('username', u).single();
-  if (existPending) { errEl.textContent = '该用户名已提交注册申请，等待审核中'; return; }
+    const { data: existPending } = await supabase.from('pending_registrations').select('id').eq('username', u).single();
+    if (existPending) { errEl.textContent = '该用户名已提交注册申请，等待审核中'; return; }
 
-  const pwHash = await sha256(p);
-  const { error } = await supabase.from('pending_registrations').insert({
-    username: u, password_hash: pwHash, email: e, created_at: new Date().toISOString()
-  });
-  if (error) { errEl.textContent = '提交失败: ' + error.message; return; }
+    const pwHash = await sha256(p);
+    const { error } = await supabase.from('pending_registrations').insert({
+      username: u, password_hash: pwHash, email: e, created_at: new Date().toISOString()
+    });
+    if (error) { errEl.textContent = '提交失败: ' + error.message; return; }
 
-  pendingVerify = { username: u, email: e };
-  document.getElementById('verifyError').textContent = '';
-  document.getElementById('verifyCode').value = '';
-  showPage('verifyPage');
-  } catch(e) { errEl.textContent = '注册异常: ' + e.message; }
+    pendingVerify = { username: u, email: e };
+    const ve = document.getElementById('verifyError');
+    const vc = document.getElementById('verifyCode');
+    if (ve) ve.textContent = '';
+    if (vc) vc.value = '';
+    showPage('verifyPage');
+  } catch(e) {
+    errEl.textContent = '注册异常: ' + e.message;
+    console.error('Register error:', e);
+  }
 }
 
 // ==================== 验证码激活 ====================
 async function doVerify() {
-  const code = document.getElementById('verifyCode').value.trim();
   const errEl = document.getElementById('verifyError');
+  if (!errEl) return;
+  const code = document.getElementById('verifyCode')?.value.trim() || '';
   if (!code || code.length !== 6) { errEl.textContent = '请输入6位验证码'; return; }
+  if (!pendingVerify) { errEl.textContent = '会话已过期，请重新注册'; return; }
+  errEl.textContent = '验证中...';
 
-  const { data: pending } = await supabase.from('pending_registrations').select('*').eq('username', pendingVerify.username).eq('verification_code', code).single();
-  if (!pending) { errEl.textContent = '验证码错误，请确认后重试'; return; }
+  try {
+    const { data: pending } = await supabase.from('pending_registrations').select('*').eq('username', pendingVerify.username).eq('verification_code', code).single();
+    if (!pending) { errEl.textContent = '验证码错误，请确认后重试'; return; }
 
-  // 创建正式用户
-  const now = Date.now();
-  const userId = now % 1000000000; // 注册时间戳后9位作为ID
-  const { error } = await supabase.from('profiles').insert({
-    id: userId, username: pending.username, password_hash: pending.password_hash,
-    email: pending.email, is_admin: false, is_banned: false, created_at: new Date().toISOString()
-  });
-  if (error) { errEl.textContent = '激活失败: ' + error.message; return; }
+    const now = Date.now();
+    const userId = now % 1000000000;
+    const { error } = await supabase.from('profiles').insert({
+      id: userId, username: pending.username, password_hash: pending.password_hash,
+      email: pending.email, is_admin: false, is_banned: false, created_at: new Date().toISOString()
+    });
+    if (error) { errEl.textContent = '激活失败: ' + error.message; return; }
 
-  // 删除待审核记录
-  await supabase.from('pending_registrations').delete().eq('id', pending.id);
+    await supabase.from('pending_registrations').delete().eq('id', pending.id);
 
-  me = { id: userId, username: pending.username, is_admin: false };
-  const token = randomToken();
-  await supabase.from('sessions').upsert({ user_id: me.id, token: token, last_active: new Date().toISOString() }, { onConflict: 'user_id' });
-  localStorage.setItem('chat_session', token);
-  pendingVerify = null;
-  enterMain();
+    me = { id: userId, username: pending.username, is_admin: false };
+    const token = randomToken();
+    await supabase.from('sessions').upsert({ user_id: me.id, token: token, last_active: new Date().toISOString() }, { onConflict: 'user_id' });
+    localStorage.setItem('chat_session', token);
+    pendingVerify = null;
+    enterMain();
+  } catch(e) {
+    errEl.textContent = '验证异常: ' + e.message;
+    console.error('Verify error:', e);
+  }
 }
 
 // ==================== 进入主界面 ====================
 async function enterMain() {
   showPage('mainPage');
-  document.getElementById('myId').textContent = me.id;
-  document.getElementById('myName').textContent = me.username;
-
-  if (me.is_admin) {
-    document.getElementById('navAdmin').style.display = 'block';
-  }
+  const myId = document.getElementById('myId');
+  const myName = document.getElementById('myName');
+  const navAdmin = document.getElementById('navAdmin');
+  if (myId) myId.textContent = me.id;
+  if (myName) myName.textContent = me.username;
+  if (navAdmin) navAdmin.style.display = me.is_admin ? 'block' : 'none';
 
   await loadAnnouncements();
   await loadFriends();
   await loadGroups();
   switchTab('public');
-
-  // 监听新消息
   setupRealtime();
 }
 
 // ==================== 实时订阅 ====================
 function setupRealtime() {
-  // 公共消息
-  supabase.channel('public-msgs')
-    .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'messages_public' }, payload => {
-      if (currentChat?.type === 'public') appendMsg(payload.new, 'other');
-    }).subscribe();
+  try {
+    supabase.channel('public-msgs')
+      .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'messages_public' }, payload => {
+        if (currentChat?.type === 'public') appendMsg(payload.new, 'other');
+      }).subscribe();
 
-  // 私聊消息
-  supabase.channel('private-msgs')
-    .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'messages_private', filter: `receiver_id=eq.${me.id}` }, payload => {
-      if (currentChat?.type === 'private' && currentChat.id === payload.new.sender_id) {
-        appendMsg(payload.new, 'other');
-      }
-    }).subscribe();
+    supabase.channel('private-msgs')
+      .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'messages_private', filter: `receiver_id=eq.${me.id}` }, payload => {
+        if (currentChat?.type === 'private' && currentChat.id === payload.new.sender_id) {
+          appendMsg(payload.new, 'other');
+        }
+      }).subscribe();
 
-  // 群聊消息
-  supabase.channel('group-msgs')
-    .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'group_messages' }, payload => {
-      if (currentChat?.type === 'group' && currentChat.id === payload.new.group_id) {
-        if (payload.new.sender_id !== me.id) appendMsg(payload.new, 'other');
-      }
-    }).subscribe();
+    supabase.channel('group-msgs')
+      .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'group_messages' }, payload => {
+        if (currentChat?.type === 'group' && currentChat.id === payload.new.group_id) {
+          if (payload.new.sender_id !== me.id) appendMsg(payload.new, 'other');
+        }
+      }).subscribe();
+  } catch(e) {
+    console.error('Realtime setup error:', e);
+  }
 }
 
 // ==================== Tab 切换 ====================
 async function switchTab(tab) {
   currentTab = tab;
   document.querySelectorAll('#sideList').forEach(el => el.style.display = 'none');
-  document.getElementById('findPanel').style.display = 'none';
-  document.getElementById('adminPanel').style.display = 'none';
+  const fp = document.getElementById('findPanel');
+  const ap = document.getElementById('adminPanel');
+  if (fp) fp.style.display = 'none';
+  if (ap) ap.style.display = 'none';
   document.querySelectorAll('.sidebar-nav button').forEach(b => b.classList.remove('active'));
-  document.getElementById('nav' + tab.charAt(0).toUpperCase() + tab.slice(1)).classList.add('active');
+  const nav = document.getElementById('nav' + tab.charAt(0).toUpperCase() + tab.slice(1));
+  if (nav) nav.classList.add('active');
 
   if (tab === 'public') enterPublicChat();
   else if (tab === 'friends') renderFriendList();
   else if (tab === 'groups') renderGroupList();
-  else if (tab === 'find') { document.getElementById('findPanel').style.display = 'block'; hideChat(); }
-  else if (tab === 'admin') { document.getElementById('adminPanel').style.display = 'block'; adminTab('pending'); hideChat(); }
+  else if (tab === 'find') { if (fp) fp.style.display = 'block'; hideChat(); }
+  else if (tab === 'admin') { if (ap) ap.style.display = 'block'; adminTab('pending'); hideChat(); }
 }
 
 function hideChat() {
-  document.getElementById('welcomeMsg').style.display = 'flex';
-  document.getElementById('chatHeader').classList.add('hidden');
-  document.getElementById('chatMsgs').classList.add('hidden');
-  document.getElementById('chatInput').classList.add('hidden');
+  const wm = document.getElementById('welcomeMsg');
+  const ch = document.getElementById('chatHeader');
+  const cm = document.getElementById('chatMsgs');
+  const ci = document.getElementById('chatInput');
+  if (wm) wm.style.display = 'flex';
+  if (ch) ch.classList.add('hidden');
+  if (cm) cm.classList.add('hidden');
+  if (ci) ci.classList.add('hidden');
   currentChat = null;
 }
 
@@ -596,25 +681,32 @@ function hideChat() {
 async function enterPublicChat() {
   currentChat = { type: 'public', id: 0, name: '公共大厅' };
   showChatHeader('公共大厅');
-  document.getElementById('chatMsgs').innerHTML = '';
-  document.getElementById('welcomeMsg').style.display = 'none';
+  const cm = document.getElementById('chatMsgs');
+  if (cm) cm.innerHTML = '';
+  const wm = document.getElementById('welcomeMsg');
+  if (wm) wm.style.display = 'none';
 
-  const { data: msgs } = await supabase.from('messages_public').select('*, profiles!sender_id(username)').order('created_at', { ascending: true }).limit(100);
-  if (msgs) msgs.forEach(m => appendMsg(m, m.sender_id === me.id ? 'self' : 'other'));
+  try {
+    const { data: msgs } = await supabase.from('messages_public').select('*, profiles!sender_id(username)').order('created_at', { ascending: true }).limit(100);
+    if (msgs) msgs.forEach(m => appendMsg(m, m.sender_id === me.id ? 'self' : 'other'));
+  } catch(e) { console.error('Public chat error:', e); }
   scrollBottom();
 }
 
 // ==================== 好友系统 ====================
 async function loadFriends() {
-  const { data: f1 } = await supabase.from('friends').select('friend_id, profiles!friend_id(id,username)').eq('user_id', me.id);
-  const { data: f2 } = await supabase.from('friends').select('user_id, profiles!user_id(id,username)').eq('friend_id', me.id);
-  friends = [];
-  if (f1) f1.forEach(f => friends.push({ id: f.friend_id, username: f.profiles.username }));
-  if (f2) f2.forEach(f => friends.push({ id: f.user_id, username: f.profiles.username }));
+  try {
+    const { data: f1 } = await supabase.from('friends').select('friend_id, profiles!friend_id(id,username)').eq('user_id', me.id);
+    const { data: f2 } = await supabase.from('friends').select('user_id, profiles!user_id(id,username)').eq('friend_id', me.id);
+    friends = [];
+    if (f1) f1.forEach(f => friends.push({ id: f.friend_id, username: f.profiles.username }));
+    if (f2) f2.forEach(f => friends.push({ id: f.user_id, username: f.profiles.username }));
+  } catch(e) { console.error('Load friends error:', e); }
 }
 
 function renderFriendList() {
   const list = document.getElementById('sideList');
+  if (!list) return;
   list.style.display = 'block';
   list.innerHTML = friends.map(f =>
     `<div class="sidebar-item" onclick="enterPrivateChat(${f.id},'${f.username}')">
@@ -623,7 +715,7 @@ function renderFriendList() {
   ).join('') || '<div style="padding:16px;color:var(--text2);font-size:13px;">暂无好友，去搜索用户添加吧</div>';
 
   const bottom = document.getElementById('sideBottom');
-  bottom.innerHTML = '';
+  if (bottom) bottom.innerHTML = '';
   hideChat();
 }
 
@@ -631,20 +723,26 @@ function renderFriendList() {
 async function enterPrivateChat(fid, fname) {
   currentChat = { type: 'private', id: fid, name: fname };
   showChatHeader(fname);
-  document.getElementById('chatMsgs').innerHTML = '';
-  document.getElementById('welcomeMsg').style.display = 'none';
+  const cm = document.getElementById('chatMsgs');
+  if (cm) cm.innerHTML = '';
+  const wm = document.getElementById('welcomeMsg');
+  if (wm) wm.style.display = 'none';
 
-  const { data: msgs } = await supabase.from('messages_private').select('*, profiles!sender_id(username)')
-    .or(`and(sender_id.eq.${me.id},receiver_id.eq.${fid}),and(sender_id.eq.${fid},receiver_id.eq.${me.id})`)
-    .order('created_at', { ascending: true }).limit(100);
-  if (msgs) msgs.forEach(m => appendMsg(m, m.sender_id === me.id ? 'self' : 'other'));
+  try {
+    const { data: msgs } = await supabase.from('messages_private').select('*, profiles!sender_id(username)')
+      .or(`and(sender_id.eq.${me.id},receiver_id.eq.${fid}),and(sender_id.eq.${fid},receiver_id.eq.${me.id})`)
+      .order('created_at', { ascending: true }).limit(100);
+    if (msgs) msgs.forEach(m => appendMsg(m, m.sender_id === me.id ? 'self' : 'other'));
+  } catch(e) { console.error('Private chat error:', e); }
   scrollBottom();
 }
 
 // 搜索用户
 async function searchUser() {
-  const q = document.getElementById('searchId').value.trim();
+  const qEl = document.getElementById('searchId');
   const result = document.getElementById('searchResult');
+  if (!qEl || !result) return;
+  const q = qEl.value.trim();
   if (!q) { result.innerHTML = ''; return; }
 
   const id = parseInt(q);
@@ -652,37 +750,44 @@ async function searchUser() {
   if (id === 1000) { result.innerHTML = '<p style="color:var(--danger)">管理员ID无法被添加为好友</p>'; return; }
   if (id === me.id) { result.innerHTML = '<p style="color:var(--text2)">这是你自己</p>'; return; }
 
-  const { data: user } = await supabase.from('profiles').select('id,username').eq('id', id).single();
-  if (!user) { result.innerHTML = '<p style="color:var(--text2)">未找到该用户</p>'; return; }
+  try {
+    const { data: user } = await supabase.from('profiles').select('id,username').eq('id', id).single();
+    if (!user) { result.innerHTML = '<p style="color:var(--text2)">未找到该用户</p>'; return; }
 
-  const isFriend = friends.some(f => f.id === user.id);
-  result.innerHTML = `
-    <div class="user-search-result">
-      <div class="info">
-        <span class="name">${user.username}</span>
-        <span class="uid">ID: ${user.id}</span>
-      </div>
-      ${isFriend ? '<span style="color:var(--green);font-size:13px;">已是好友</span>' :
-        `<button class="btn btn-accent btn-sm" onclick="addFriend(${user.id},'${user.username}')">添加好友</button>`}
-    </div>`;
+    const isFriend = friends.some(f => f.id === user.id);
+    result.innerHTML = `
+      <div class="user-search-result">
+        <div class="info">
+          <span class="name">${user.username}</span>
+          <span class="uid">ID: ${user.id}</span>
+        </div>
+        ${isFriend ? '<span style="color:var(--green);font-size:13px;">已是好友</span>' :
+          `<button class="btn btn-accent btn-sm" onclick="addFriend(${user.id},'${user.username}')">添加好友</button>`}
+      </div>`;
+  } catch(e) { result.innerHTML = '<p style="color:var(--danger)">搜索失败: ' + e.message + '</p>'; }
 }
 
 async function addFriend(fid, fname) {
-  await supabase.from('friends').insert({ user_id: me.id, friend_id: fid, created_at: new Date().toISOString() });
-  friends.push({ id: fid, username: fname });
-  document.getElementById('searchResult').innerHTML =
-    `<div class="user-search-result"><div class="info"><span class="name">${fname}</span></div><span style="color:var(--green);font-size:13px;">已添加好友</span></div>`;
-  renderFriendList();
+  try {
+    await supabase.from('friends').insert({ user_id: me.id, friend_id: fid, created_at: new Date().toISOString() });
+    friends.push({ id: fid, username: fname });
+    const sr = document.getElementById('searchResult');
+    if (sr) sr.innerHTML = `<div class="user-search-result"><div class="info"><span class="name">${fname}</span></div><span style="color:var(--green);font-size:13px;">已添加好友</span></div>`;
+    renderFriendList();
+  } catch(e) { console.error('Add friend error:', e); }
 }
 
 // ==================== 群聊系统 ====================
 async function loadGroups() {
-  const { data } = await supabase.from('group_members').select('group_id, groups!inner(*)').eq('user_id', me.id);
-  groups = data ? data.map(d => ({ id: d.group_id, name: d.groups.name, creator_id: d.groups.creator_id })) : [];
+  try {
+    const { data } = await supabase.from('group_members').select('group_id, groups!inner(*)').eq('user_id', me.id);
+    groups = data ? data.map(d => ({ id: d.group_id, name: d.groups.name, creator_id: d.groups.creator_id })) : [];
+  } catch(e) { console.error('Load groups error:', e); }
 }
 
 function renderGroupList() {
   const list = document.getElementById('sideList');
+  if (!list) return;
   list.style.display = 'block';
   list.innerHTML = groups.map(g =>
     `<div class="sidebar-item" onclick="enterGroupChat(${g.id},'${g.name}')">
@@ -692,7 +797,7 @@ function renderGroupList() {
   ).join('') || '<div style="padding:16px;color:var(--text2);font-size:13px;">暂无群聊</div>';
 
   const bottom = document.getElementById('sideBottom');
-  bottom.innerHTML = `
+  if (bottom) bottom.innerHTML = `
     <button class="btn btn-accent btn-sm" style="flex:1" onclick="openModal('createGroupModal')">创建群聊</button>
     <button class="btn btn-ghost btn-sm" style="flex:1" onclick="openModal('joinGroupModal')">加入群聊</button>`;
   hideChat();
@@ -701,91 +806,107 @@ function renderGroupList() {
 async function enterGroupChat(gid, gname) {
   currentChat = { type: 'group', id: gid, name: gname };
   showChatHeader(gname + ' (群聊)');
-  document.getElementById('chatMsgs').innerHTML = '';
-  document.getElementById('welcomeMsg').style.display = 'none';
+  const cm = document.getElementById('chatMsgs');
+  if (cm) cm.innerHTML = '';
+  const wm = document.getElementById('welcomeMsg');
+  if (wm) wm.style.display = 'none';
 
-  const { data: msgs } = await supabase.from('group_messages').select('*, profiles!sender_id(username)').eq('group_id', gid).order('created_at', { ascending: true }).limit(100);
-  if (msgs) msgs.forEach(m => appendMsg(m, m.sender_id === me.id ? 'self' : 'other'));
+  try {
+    const { data: msgs } = await supabase.from('group_messages').select('*, profiles!sender_id(username)').eq('group_id', gid).order('created_at', { ascending: true }).limit(100);
+    if (msgs) msgs.forEach(m => appendMsg(m, m.sender_id === me.id ? 'self' : 'other'));
+  } catch(e) { console.error('Group chat error:', e); }
   scrollBottom();
 }
 
 async function createGroup() {
-  const name = document.getElementById('groupName').value.trim();
-  const pass = document.getElementById('groupPass').value.trim();
+  const nameEl = document.getElementById('groupName');
+  const passEl = document.getElementById('groupPass');
+  if (!nameEl) return;
+  const name = nameEl.value.trim();
+  const pass = passEl ? passEl.value.trim() : '';
   if (!name) return alert('请输入群聊名称');
 
-  const pwHash = pass ? await sha256(pass) : null;
-  const { data, error } = await supabase.from('groups').insert({
-    name, creator_id: me.id, password_hash: pwHash, created_at: new Date().toISOString()
-  }).select().single();
-  if (error) return alert('创建失败: ' + error.message);
+  try {
+    const pwHash = pass ? await sha256(pass) : null;
+    const { data, error } = await supabase.from('groups').insert({
+      name, creator_id: me.id, password_hash: pwHash, created_at: new Date().toISOString()
+    }).select().single();
+    if (error) return alert('创建失败: ' + error.message);
 
-  await supabase.from('group_members').insert({ group_id: data.id, user_id: me.id, joined_at: new Date().toISOString() });
-  groups.push({ id: data.id, name, creator_id: me.id });
-  closeModal('createGroupModal');
-  document.getElementById('groupName').value = '';
-  document.getElementById('groupPass').value = '';
-  renderGroupList();
-  enterGroupChat(data.id, name);
+    await supabase.from('group_members').insert({ group_id: data.id, user_id: me.id, joined_at: new Date().toISOString() });
+    groups.push({ id: data.id, name, creator_id: me.id });
+    closeModal('createGroupModal');
+    nameEl.value = '';
+    if (passEl) passEl.value = '';
+    renderGroupList();
+    enterGroupChat(data.id, name);
+  } catch(e) { alert('创建异常: ' + e.message); }
 }
 
 async function joinGroup() {
-  const gid = parseInt(document.getElementById('joinGroupId').value.trim());
-  const pass = document.getElementById('joinGroupPass').value.trim();
+  const gidEl = document.getElementById('joinGroupId');
+  const passEl = document.getElementById('joinGroupPass');
+  if (!gidEl) return;
+  const gid = parseInt(gidEl.value.trim());
+  const pass = passEl ? passEl.value.trim() : '';
   if (!gid) return alert('请输入群聊ID');
 
-  const { data: grp } = await supabase.from('groups').select('*').eq('id', gid).single();
-  if (!grp) return alert('群聊不存在');
+  try {
+    const { data: grp } = await supabase.from('groups').select('*').eq('id', gid).single();
+    if (!grp) return alert('群聊不存在');
 
-  if (grp.password_hash) {
-    if (!pass) return alert('该群需要密码');
-    const pwHash = await sha256(pass);
-    if (pwHash !== grp.password_hash) return alert('密码错误');
-  }
+    if (grp.password_hash) {
+      if (!pass) return alert('该群需要密码');
+      const pwHash = await sha256(pass);
+      if (pwHash !== grp.password_hash) return alert('密码错误');
+    }
 
-  const { data: exist } = await supabase.from('group_members').select('*').eq('group_id', gid).eq('user_id', me.id).single();
-  if (exist) return alert('你已在该群中');
+    const { data: exist } = await supabase.from('group_members').select('*').eq('group_id', gid).eq('user_id', me.id).single();
+    if (exist) return alert('你已在该群中');
 
-  await supabase.from('group_members').insert({ group_id: gid, user_id: me.id, joined_at: new Date().toISOString() });
-  groups.push({ id: gid, name: grp.name, creator_id: grp.creator_id });
-  closeModal('joinGroupModal');
-  document.getElementById('joinGroupId').value = '';
-  document.getElementById('joinGroupPass').value = '';
-  renderGroupList();
-  enterGroupChat(gid, grp.name);
+    await supabase.from('group_members').insert({ group_id: gid, user_id: me.id, joined_at: new Date().toISOString() });
+    groups.push({ id: gid, name: grp.name, creator_id: grp.creator_id });
+    closeModal('joinGroupModal');
+    gidEl.value = '';
+    if (passEl) passEl.value = '';
+    renderGroupList();
+    enterGroupChat(gid, grp.name);
+  } catch(e) { alert('加入异常: ' + e.message); }
 }
 
 // ==================== 消息发送 ====================
 async function sendMsg() {
   const input = document.getElementById('msgInput');
+  if (!input) return;
   const content = input.value.trim();
   if (!content || !currentChat) return;
   input.value = '';
 
-  if (currentChat.type === 'public') {
-    await supabase.from('messages_public').insert({ sender_id: me.id, content, created_at: new Date().toISOString() });
-  } else if (currentChat.type === 'private') {
-    await supabase.from('messages_private').insert({ sender_id: me.id, receiver_id: currentChat.id, content, created_at: new Date().toISOString() });
-    // 本地立即显示
-    appendMsg({ sender_id: me.id, content, created_at: new Date().toISOString() }, 'self');
-    scrollBottom();
-  } else if (currentChat.type === 'group') {
-    await supabase.from('group_messages').insert({ group_id: currentChat.id, sender_id: me.id, content, created_at: new Date().toISOString() });
-    appendMsg({ sender_id: me.id, content, created_at: new Date().toISOString(), profiles: { username: me.username } }, 'self');
-    scrollBottom();
-  }
+  try {
+    if (currentChat.type === 'public') {
+      await supabase.from('messages_public').insert({ sender_id: me.id, content, created_at: new Date().toISOString() });
+    } else if (currentChat.type === 'private') {
+      await supabase.from('messages_private').insert({ sender_id: me.id, receiver_id: currentChat.id, content, created_at: new Date().toISOString() });
+      appendMsg({ sender_id: me.id, content, created_at: new Date().toISOString() }, 'self');
+      scrollBottom();
+    } else if (currentChat.type === 'group') {
+      await supabase.from('group_messages').insert({ group_id: currentChat.id, sender_id: me.id, content, created_at: new Date().toISOString() });
+      appendMsg({ sender_id: me.id, content, created_at: new Date().toISOString(), profiles: { username: me.username } }, 'self');
+      scrollBottom();
+    }
+  } catch(e) { console.error('Send msg error:', e); alert('发送失败: ' + e.message); }
 }
 
 // ==================== 公告 ====================
 async function loadAnnouncements() {
-  const { data } = await supabase.from('announcements').select('*').order('created_at', { ascending: false }).limit(1);
-  const bar = document.getElementById('announceBar');
-  if (data && data.length > 0) {
-    bar.textContent = '📢 公告: ' + data[0].content;
-    bar.classList.remove('hidden');
-  } else {
-    bar.classList.add('hidden');
-  }
+  try {
+    const { data } = await supabase.from('announcements').select('*').order('created_at', { ascending: false }).limit(1);
+    const bar = document.getElementById('announceBar');
+    if (bar) {
+      if (data && data.length > 0) { bar.textContent = '\ud83d\udce2 公告: ' + data[0].content; bar.classList.remove('hidden'); }
+      else { bar.classList.add('hidden'); }
+    }
+  } catch(e) { console.error('Announcements error:', e); }
 }
 
 // ==================== 管理员功能 ====================
@@ -795,191 +916,228 @@ async function adminTab(tab) {
   document.querySelectorAll('#adminPanel .admin-section').forEach(s => s.classList.remove('active'));
 
   if (tab === 'pending') {
-    document.querySelector('#adminPanel .admin-tabs button:first-child').classList.add('active');
-    document.getElementById('adminPending').classList.add('active');
+    const btn = document.querySelector('#adminPanel .admin-tabs button:first-child');
+    if (btn) btn.classList.add('active');
+    const sec = document.getElementById('adminPending');
+    if (sec) sec.classList.add('active');
     await loadPending();
   } else if (tab === 'users') {
-    document.querySelector('#adminPanel .admin-tabs button:nth-child(2)').classList.add('active');
-    document.getElementById('adminUsers').classList.add('active');
+    const btn = document.querySelector('#adminPanel .admin-tabs button:nth-child(2)');
+    if (btn) btn.classList.add('active');
+    const sec = document.getElementById('adminUsers');
+    if (sec) sec.classList.add('active');
     await loadUsers();
   } else if (tab === 'createUser') {
-    document.querySelector('#adminPanel .admin-tabs button:nth-child(3)').classList.add('active');
-    document.getElementById('adminCreateUser').classList.add('active');
+    const btn = document.querySelector('#adminPanel .admin-tabs button:nth-child(3)');
+    if (btn) btn.classList.add('active');
+    const sec = document.getElementById('adminCreateUser');
+    if (sec) sec.classList.add('active');
   } else if (tab === 'announce') {
-    document.querySelector('#adminPanel .admin-tabs button:nth-child(4)').classList.add('active');
-    document.getElementById('adminAnnounce').classList.add('active');
+    const btn = document.querySelector('#adminPanel .admin-tabs button:nth-child(4)');
+    if (btn) btn.classList.add('active');
+    const sec = document.getElementById('adminAnnounce');
+    if (sec) sec.classList.add('active');
     await loadAnnounceList();
   } else if (tab === 'groups') {
-    document.querySelector('#adminPanel .admin-tabs button:nth-child(5)').classList.add('active');
-    document.getElementById('adminGroups').classList.add('active');
+    const btn = document.querySelector('#adminPanel .admin-tabs button:nth-child(5)');
+    if (btn) btn.classList.add('active');
+    const sec = document.getElementById('adminGroups');
+    if (sec) sec.classList.add('active');
     await loadAdminGroups();
   }
 }
 
 async function loadPending() {
-  const { data } = await supabase.from('pending_registrations').select('*').order('created_at', { ascending: false });
-  const tbody = document.querySelector('#pendingTable tbody');
-  tbody.innerHTML = data && data.length ? data.map(p => `
-    <tr>
-      <td>${p.username}</td>
-      <td>${p.email}</td>
-      <td>${new Date(p.created_at).toLocaleString()}</td>
-      <td><span style="color:var(--accent);font-weight:500;">${p.verification_code || '未生成'}</span></td>
-      <td>
-        <button class="btn btn-accent btn-sm" onclick="genVerificationCode('${p.id}','${p.email}','${p.username}')">生成验证码</button>
-        <button class="btn btn-danger btn-sm" onclick="rejectPending('${p.id}')">拒绝</button>
-      </td>
-    </tr>`).join('') : '<tr><td colspan="5" style="color:var(--text2);text-align:center;">暂无待审核注册</td></tr>';
+  try {
+    const { data } = await supabase.from('pending_registrations').select('*').order('created_at', { ascending: false });
+    const tbody = document.querySelector('#pendingTable tbody');
+    if (tbody) tbody.innerHTML = data && data.length ? data.map(p => `
+      <tr>
+        <td>${p.username}</td>
+        <td>${p.email}</td>
+        <td>${new Date(p.created_at).toLocaleString()}</td>
+        <td><span style="color:var(--accent);font-weight:500;">${p.verification_code || '未生成'}</span></td>
+        <td>
+          <button class="btn btn-accent btn-sm" onclick="genVerificationCode('${p.id}','${p.email}','${p.username}')">生成验证码</button>
+          <button class="btn btn-danger btn-sm" onclick="rejectPending('${p.id}')">拒绝</button>
+        </td>
+      </tr>`).join('') : '<tr><td colspan="5" style="color:var(--text2);text-align:center;">\u6682\u65e0\u5f85\u5ba1\u6838\u6ce8\u518c</td></tr>';
+  } catch(e) { console.error('Load pending error:', e); }
 }
 
 async function genVerificationCode(id, email, username) {
-  const code = Math.floor(100000 + Math.random() * 900000).toString();
-  await supabase.from('pending_registrations').update({ verification_code: code }).eq('id', id);
-  alert(`验证码: ${code}\n\n请将此验证码发送到用户邮箱: ${email}\n用户名: ${username}\n\n复制后在邮件中发送验证码，然后在下方点击"已发送"`);
-  await loadPending();
+  try {
+    const code = Math.floor(100000 + Math.random() * 900000).toString();
+    await supabase.from('pending_registrations').update({ verification_code: code }).eq('id', id);
+    alert(`\u9a8c\u8bc1\u7801: ${code}\n\n\u8bf7\u5c06\u6b64\u9a8c\u8bc1\u7801\u53d1\u9001\u5230\u7528\u6237\u90ae\u7bb1: ${email}\n\u7528\u6237\u540d: ${username}\n\n\u590d\u5236\u540e\u5728\u90ae\u4ef6\u4e2d\u53d1\u9001\u9a8c\u8bc1\u7801\uff0c\u7136\u540e\u5728\u4e0b\u65b9\u70b9\u51fb"\u5df2\u53d1\u9001"`);
+    await loadPending();
+  } catch(e) { console.error('Gen code error:', e); }
 }
 
 async function rejectPending(id) {
-  if (!confirm('确定拒绝该注册申请？')) return;
-  await supabase.from('pending_registrations').delete().eq('id', id);
-  await loadPending();
+  if (!confirm('\u786e\u5b9a\u62d2\u7edd\u8be5\u6ce8\u518c\u7533\u8bf7\uff1f')) return;
+  try {
+    await supabase.from('pending_registrations').delete().eq('id', id);
+    await loadPending();
+  } catch(e) { console.error('Reject pending error:', e); }
 }
 
 // ==================== 管理员直接创建账号 ====================
 async function adminCreateUser() {
-  const username = document.getElementById('createUserName').value.trim();
-  const password = document.getElementById('createUserPass').value;
-  const email = document.getElementById('createUserEmail').value.trim();
+  const uEl = document.getElementById('createUserName');
+  const pEl = document.getElementById('createUserPass');
+  const eEl = document.getElementById('createUserEmail');
   const msg = document.getElementById('createUserMsg');
+  if (!uEl || !pEl || !msg) return;
 
-  if (!username || username.length < 2 || username.length > 20) { msg.innerHTML = '<span style="color:var(--danger)">用户名需2-20个字符</span>'; return; }
-  if (!password || password.length < 6) { msg.innerHTML = '<span style="color:var(--danger)">密码至少6位</span>'; return; }
+  const username = uEl.value.trim();
+  const password = pEl.value;
+  const email = eEl ? eEl.value.trim() : '';
+  if (!username || username.length < 2 || username.length > 20) { msg.innerHTML = '<span style="color:var(--danger)">\u7528\u6237\u540d\u97002-20\u4e2a\u5b57\u7b26</span>'; return; }
+  if (!password || password.length < 6) { msg.innerHTML = '<span style="color:var(--danger)">\u5bc6\u7801\u81f3\u5c116\u4f4d</span>'; return; }
 
-  // 检查用户名是否已存在
-  const { data: exist } = await supabase.from('profiles').select('id').eq('username', username).single();
-  if (exist) { msg.innerHTML = '<span style="color:var(--danger)">用户名已被占用</span>'; return; }
+  try {
+    const { data: exist } = await supabase.from('profiles').select('id').eq('username', username).single();
+    if (exist) { msg.innerHTML = '<span style="color:var(--danger)">\u7528\u6237\u540d\u5df2\u88ab\u5360\u7528</span>'; return; }
 
-  // 生成唯一用户ID（避开1000和已有ID）
-  const now = Date.now();
-  let uid = now % 900000000 + 100000;
-  // 确保不冲突
-  let conflict = true;
-  while (conflict) {
-    const { data: c } = await supabase.from('profiles').select('id').eq('id', uid).single();
-    if (!c) conflict = false;
-    else uid++;
-  }
+    const now = Date.now();
+    let uid = now % 900000000 + 100000;
+    let conflict = true;
+    while (conflict) {
+      const { data: c } = await supabase.from('profiles').select('id').eq('id', uid).single();
+      if (!c) conflict = false; else uid++;
+    }
 
-  const pwHash = await sha256(password);
-  const { error } = await supabase.from('profiles').insert({
-    id: uid, username: username, password_hash: pwHash,
-    email: email || null, is_admin: false, is_banned: false,
-    created_at: new Date().toISOString()
-  });
+    const pwHash = await sha256(password);
+    const { error } = await supabase.from('profiles').insert({
+      id: uid, username: username, password_hash: pwHash,
+      email: email || null, is_admin: false, is_banned: false,
+      created_at: new Date().toISOString()
+    });
 
-  if (error) { msg.innerHTML = `<span style="color:var(--danger)">创建失败: ${error.message}</span>`; return; }
+    if (error) { msg.innerHTML = `<span style="color:var(--danger)">\u521b\u5efa\u5931\u8d25: ${error.message}</span>`; return; }
 
-  msg.innerHTML = `<span style="color:var(--green)">✅ 账号创建成功！用户名: ${username}，ID: ${uid}${email ? '，邮箱: ' + email : ''}</span>`;
-  document.getElementById('createUserName').value = '';
-  document.getElementById('createUserPass').value = '';
-  document.getElementById('createUserEmail').value = '';
+    msg.innerHTML = `<span style="color:var(--green)">\u2705 \u8d26\u53f7\u521b\u5efa\u6210\u529f\uff01\u7528\u6237\u540d: ${username}\uff0cID: ${uid}${email ? '\uff0c\u90ae\u7bb1: ' + email : ''}</span>`;
+    uEl.value = ''; pEl.value = ''; if (eEl) eEl.value = '';
+  } catch(e) { msg.innerHTML = `<span style="color:var(--danger)">\u521b\u5efa\u5f02\u5e38: ${e.message}</span>`; }
 }
 
 async function loadUsers() {
-  const { data } = await supabase.from('profiles').select('*').order('created_at', { ascending: false });
-  const tbody = document.querySelector('#usersTable tbody');
-  tbody.innerHTML = data ? data.map(u => `
-    <tr>
-      <td>${u.id}</td>
-      <td>${u.username} ${u.is_admin ? '<span style="color:var(--purple)">管理员</span>' : ''}</td>
-      <td>${u.email || '-'}</td>
-      <td style="color:${u.is_banned ? 'var(--danger)' : 'var(--green)'}">${u.is_banned ? '已封禁' : '正常'}</td>
-      <td>
-        ${u.id === 1000 ? '-' : `
-          ${u.is_banned
-            ? `<button class="btn btn-accent btn-sm" onclick="banUser(${u.id},false)">解封</button>`
-            : `<button class="btn btn-danger btn-sm" onclick="banUser(${u.id},true)">封号</button>`}
-          <button class="btn btn-ghost btn-sm" onclick="kickUser(${u.id})">强制下线</button>
-        `}
-      </td>
-    </tr>`).join('') : '<tr><td colspan="5" style="color:var(--text2);text-align:center;">无数据</td></tr>';
+  try {
+    const { data } = await supabase.from('profiles').select('*').order('created_at', { ascending: false });
+    const tbody = document.querySelector('#usersTable tbody');
+    if (tbody) tbody.innerHTML = data ? data.map(u => `
+      <tr>
+        <td>${u.id}</td>
+        <td>${u.username} ${u.is_admin ? '<span style="color:var(--purple)">\u7ba1\u7406\u5458</span>' : ''}</td>
+        <td>${u.email || '-'}</td>
+        <td style="color:${u.is_banned ? 'var(--danger)' : 'var(--green)'}">${u.is_banned ? '\u5df2\u5c01\u7981' : '\u6b63\u5e38'}</td>
+        <td>
+          ${u.id === 1000 ? '-' : `
+            ${u.is_banned
+              ? `<button class="btn btn-accent btn-sm" onclick="banUser(${u.id},false)">\u89e3\u5c01</button>`
+              : `<button class="btn btn-danger btn-sm" onclick="banUser(${u.id},true)">\u5c01\u53f7</button>`}
+            <button class="btn btn-ghost btn-sm" onclick="kickUser(${u.id})">\u5f3a\u5236\u4e0b\u7ebf</button>
+          `}
+        </td>
+      </tr>`).join('') : '<tr><td colspan="5" style="color:var(--text2);text-align:center;">\u65e0\u6570\u636e</td></tr>';
+  } catch(e) { console.error('Load users error:', e); }
 }
 
 async function banUser(uid, ban) {
-  if (!confirm(ban ? `确定封禁用户 ID:${uid} 吗？` : `确定解封用户 ID:${uid} 吗？`)) return;
-  await supabase.from('profiles').update({ is_banned: ban }).eq('id', uid);
-  if (ban) {
-    await supabase.from('sessions').delete().eq('user_id', uid);
-  }
-  await loadUsers();
+  if (!confirm(ban ? `\u786e\u5b9a\u5c01\u7981\u7528\u6237 ID:${uid} \u5417\uff1f` : `\u786e\u5b9a\u89e3\u5c01\u7528\u6237 ID:${uid} \u5417\uff1f`)) return;
+  try {
+    await supabase.from('profiles').update({ is_banned: ban }).eq('id', uid);
+    if (ban) await supabase.from('sessions').delete().eq('user_id', uid);
+    await loadUsers();
+  } catch(e) { console.error('Ban user error:', e); }
 }
 
 async function kickUser(uid) {
-  if (!confirm(`确定强制下线用户 ID:${uid} 吗？对方会立刻被登出。`)) return;
-  await supabase.from('sessions').delete().eq('user_id', uid);
-  alert('已强制下线');
+  if (!confirm(`\u786e\u5b9a\u5f3a\u5236\u4e0b\u7ebf\u7528\u6237 ID:${uid} \u5417\uff1f\u5bf9\u65b9\u4f1a\u7acb\u523b\u88ab\u767b\u51fa\u3002`)) return;
+  try {
+    await supabase.from('sessions').delete().eq('user_id', uid);
+    alert('\u5df2\u5f3a\u5236\u4e0b\u7ebf');
+  } catch(e) { console.error('Kick user error:', e); }
 }
 
 async function postAnnounce() {
-  const content = document.getElementById('announceInput').value.trim();
-  if (!content) return alert('请输入公告内容');
-  await supabase.from('announcements').insert({ content, created_at: new Date().toISOString() });
-  document.getElementById('announceInput').value = '';
-  await loadAnnounceList();
-  await loadAnnouncements();
+  const content = document.getElementById('announceInput')?.value.trim();
+  if (!content) return alert('\u8bf7\u8f93\u5165\u516c\u544a\u5185\u5bb9');
+  try {
+    await supabase.from('announcements').insert({ content, created_at: new Date().toISOString() });
+    const ai = document.getElementById('announceInput');
+    if (ai) ai.value = '';
+    await loadAnnounceList();
+    await loadAnnouncements();
+  } catch(e) { console.error('Post announce error:', e); }
 }
 
 async function loadAnnounceList() {
-  const { data } = await supabase.from('announcements').select('*').order('created_at', { ascending: false });
-  const tbody = document.querySelector('#announceTable tbody');
-  tbody.innerHTML = data ? data.map(a => `
-    <tr>
-      <td>${a.content}</td>
-      <td>${new Date(a.created_at).toLocaleString()}</td>
-      <td><button class="btn btn-danger btn-sm" onclick="delAnnounce('${a.id}')">删除</button></td>
-    </tr>`).join('') : '<tr><td colspan="3" style="color:var(--text2);text-align:center;">暂无公告</td></tr>';
+  try {
+    const { data } = await supabase.from('announcements').select('*').order('created_at', { ascending: false });
+    const tbody = document.querySelector('#announceTable tbody');
+    if (tbody) tbody.innerHTML = data ? data.map(a => `
+      <tr>
+        <td>${a.content}</td>
+        <td>${new Date(a.created_at).toLocaleString()}</td>
+        <td><button class="btn btn-danger btn-sm" onclick="delAnnounce('${a.id}')">\u5220\u9664</button></td>
+      </tr>`).join('') : '<tr><td colspan="3" style="color:var(--text2);text-align:center;">\u6682\u65e0\u516c\u544a</td></tr>';
+  } catch(e) { console.error('Load announce error:', e); }
 }
 
 async function delAnnounce(id) {
-  if (!confirm('确定删除该公告？')) return;
-  await supabase.from('announcements').delete().eq('id', id);
-  await loadAnnounceList();
-  await loadAnnouncements();
+  if (!confirm('\u786e\u5b9a\u5220\u9664\u8be5\u516c\u544a\uff1f')) return;
+  try {
+    await supabase.from('announcements').delete().eq('id', id);
+    await loadAnnounceList();
+    await loadAnnouncements();
+  } catch(e) { console.error('Del announce error:', e); }
 }
 
 async function loadAdminGroups() {
-  const { data } = await supabase.from('groups').select('*, profiles!creator_id(username)').order('created_at', { ascending: false });
-  const tbody = document.querySelector('#adminGroupsTable tbody');
-  tbody.innerHTML = data ? data.map(g => `
-    <tr>
-      <td>${g.name}</td>
-      <td>${g.profiles?.username || g.creator_id}</td>
-      <td>${new Date(g.created_at).toLocaleString()}</td>
-      <td><button class="btn btn-danger btn-sm" onclick="delGroup(${g.id})">解散群聊</button></td>
-    </tr>`).join('') : '<tr><td colspan="4" style="color:var(--text2);text-align:center;">暂无群聊</td></tr>';
+  try {
+    const { data } = await supabase.from('groups').select('*, profiles!creator_id(username)').order('created_at', { ascending: false });
+    const tbody = document.querySelector('#adminGroupsTable tbody');
+    if (tbody) tbody.innerHTML = data ? data.map(g => `
+      <tr>
+        <td>${g.name}</td>
+        <td>${g.profiles?.username || g.creator_id}</td>
+        <td>${new Date(g.created_at).toLocaleString()}</td>
+        <td><button class="btn btn-danger btn-sm" onclick="delGroup(${g.id})">\u89e3\u6563\u7fa4\u804a</button></td>
+      </tr>`).join('') : '<tr><td colspan="4" style="color:var(--text2);text-align:center;">\u6682\u65e0\u7fa4\u804a</td></tr>';
+  } catch(e) { console.error('Load admin groups error:', e); }
 }
 
 async function delGroup(gid) {
-  if (!confirm('确定解散该群聊？所有消息将被删除。')) return;
-  await supabase.from('group_messages').delete().eq('group_id', gid);
-  await supabase.from('group_members').delete().eq('group_id', gid);
-  await supabase.from('groups').delete().eq('id', gid);
-  groups = groups.filter(g => g.id !== gid);
-  await loadAdminGroups();
-  if (currentChat?.type === 'group' && currentChat.id === gid) hideChat();
+  if (!confirm('\u786e\u5b9a\u89e3\u6563\u8be5\u7fa4\u804a\uff1f\u6240\u6709\u6d88\u606f\u5c06\u88ab\u5220\u9664\u3002')) return;
+  try {
+    await supabase.from('group_messages').delete().eq('group_id', gid);
+    await supabase.from('group_members').delete().eq('group_id', gid);
+    await supabase.from('groups').delete().eq('id', gid);
+    groups = groups.filter(g => g.id !== gid);
+    await loadAdminGroups();
+    if (currentChat?.type === 'group' && currentChat.id === gid) hideChat();
+  } catch(e) { console.error('Del group error:', e); }
 }
 
 // ==================== UI 工具函数 ====================
 function showChatHeader(name) {
-  document.getElementById('chatHeader').classList.remove('hidden');
-  document.getElementById('chatHeader').innerHTML = `<span>${name}</span>`;
-  document.getElementById('chatMsgs').classList.remove('hidden');
-  document.getElementById('chatInput').classList.remove('hidden');
-  document.getElementById('welcomeMsg').style.display = 'none';
-  document.getElementById('msgInput').focus();
+  const ch = document.getElementById('chatHeader');
+  const cm = document.getElementById('chatMsgs');
+  const ci = document.getElementById('chatInput');
+  const wm = document.getElementById('welcomeMsg');
+  if (ch) { ch.classList.remove('hidden'); ch.innerHTML = `<span>${name}</span>`; }
+  if (cm) cm.classList.remove('hidden');
+  if (ci) ci.classList.remove('hidden');
+  if (wm) wm.style.display = 'none';
+  const mi = document.getElementById('msgInput');
+  if (mi) mi.focus();
 }
 
 function appendMsg(m, side) {
+  const cm = document.getElementById('chatMsgs');
+  if (!cm) return;
   const div = document.createElement('div');
   const time = new Date(m.created_at).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' });
   if (side === 'self') {
@@ -990,39 +1148,46 @@ function appendMsg(m, side) {
     const sender = m.profiles?.username || m.sender_id;
     div.innerHTML = `<div class="msg-sender">${sender}</div>${m.content}<div class="msg-time">${time}</div>`;
   }
-  document.getElementById('chatMsgs').appendChild(div);
+  cm.appendChild(div);
 }
 
 function scrollBottom() {
   const el = document.getElementById('chatMsgs');
-  setTimeout(() => { el.scrollTop = el.scrollHeight; }, 50);
+  if (el) setTimeout(() => { el.scrollTop = el.scrollHeight; }, 50);
 }
 
 function openModal(id) {
-  document.getElementById(id).classList.remove('hidden');
+  const el = document.getElementById(id);
+  if (el) el.classList.remove('hidden');
 }
 
 function closeModal(id) {
-  document.getElementById(id).classList.add('hidden');
+  const el = document.getElementById(id);
+  if (el) el.classList.add('hidden');
 }
 
 function doLogout() {
-  if (supabase && me) supabase.from('sessions').delete().eq('user_id', me.id);
+  try {
+    if (supabase && me) supabase.from('sessions').delete().eq('user_id', me.id);
+  } catch(e) {}
   localStorage.removeItem('chat_session');
   me = null;
   currentChat = null;
-  showPage('loginPage');
-  document.getElementById('loginError').textContent = '';
+  showLogin();
+  const le = document.getElementById('loginError');
+  if (le) le.textContent = '';
 }
 
 // ==================== 工具函数 ====================
 async function sha256(str) {
+  if (!crypto || !crypto.subtle) throw new Error('当前环境不支持加密，请使用HTTPS或升级浏览器');
   const buf = new TextEncoder().encode(str);
   const hash = await crypto.subtle.digest('SHA-256', buf);
   return Array.from(new Uint8Array(hash)).map(b => b.toString(16).padStart(2, '0')).join('');
 }
 
 function randomToken() {
+  if (!crypto || !crypto.getRandomValues) throw new Error('浏览器不支持随机数生成');
   return Array.from(crypto.getRandomValues(new Uint8Array(32))).map(b => b.toString(16).padStart(2, '0')).join('');
 }
 </script>
