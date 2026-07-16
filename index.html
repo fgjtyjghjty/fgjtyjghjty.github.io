@@ -330,10 +330,8 @@ let adminTargetTab = 'pending';
 
 // ==================== 初始化 ====================
 document.addEventListener('DOMContentLoaded', () => {
-  if (SUPABASE_URL !== 'https://dnfdynwagnwadjbvoubmj.supabase.co') {
-    supabase = window.supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
-    checkSession();
-  }
+  supabase = window.supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
+  checkSession();
 });
 
 async function checkSession() {
